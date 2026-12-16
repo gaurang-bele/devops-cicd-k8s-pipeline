@@ -1,6 +1,7 @@
 import os
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 app = FastAPI(title="devops-cicd-k8s-pipeline")
 
@@ -12,8 +13,11 @@ def read_root() -> dict[str, str]:
 
 
 @app.get("/health")
-def health_check() -> dict[str, str]:
+def health_check() -> dict[str, str] | JSONResponse:
     """Return service health status for Kubernetes probes and CI checks."""
+    # Rollback demo: fail only inside Kubernetes pods while unit tests stay green.
+    if os.getenv("KUBERNETES_SERVICE_HOST"):
+        return JSONResponse(status_code=500, content={"status": "unhealthy"})
     return {"status": "ok"}
 
 
