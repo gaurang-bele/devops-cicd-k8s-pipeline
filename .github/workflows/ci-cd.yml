@@ -70,3 +70,140 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
+
+  deploy:
+    name: Deploy to kind & Verify
+    needs: build-push
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install kind and create cluster
+        run: |
+          curl -fsSLo ./kind https://kind.sigs.k8s.io/dl/v0.26.0/kind-linux-amd64
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+          kind create cluster --name devops-ci --wait 60s
+          kubectl cluster-info
+
+      - name: Deploy, verify, and rollback on failure
+        run: |
+          set -euo pipefail
+
+          IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          CANDIDATE_IMAGE="${IMAGE_REPO}:${GITHUB_SHA}"
+          STABLE_IMAGE="${IMAGE_REPO}:stable"
+          BASELINE_EXISTS=false
+
+          verify_service() {
+            local mode="$1"
+            local target_sha="$2"
+            local pf_pid=""
+            local health_resp=""
+            local version_resp=""
+            local rc=0
+
+            kubectl port-forward svc/devops-app 18080:80 >/tmp/pf.log 2>&1 &
+            pf_pid=$!
+
+            for _ in $(seq 1 15); do
+              if curl -sf http://127.0.0.1:18080/health >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+
+            health_resp=$(curl -sf http://127.0.0.1:18080/health || true)
+            version_resp=$(curl -sf http://127.0.0.1:18080/version || true)
+            echo "GET /health -> ${health_resp}"
+            echo "GET /version -> ${version_resp}"
+
+            set +e
+            python3 - "${mode}" "${target_sha}" "${health_resp}" "${version_resp}" <<'PY'
+          import json
+          import sys
+
+          mode, target_sha, health_raw, version_raw = sys.argv[1:5]
+          assert health_raw, "Empty response from /health"
+          assert version_raw, "Empty response from /version"
+          health = json.loads(health_raw)
+          version = json.loads(version_raw)
+          assert health.get("status") == "ok", f"Unexpected /health payload: {health}"
+          actual_ver = version.get("version")
+          assert actual_ver, f"Missing version in /version payload: {version}"
+          if mode == "exact":
+              assert actual_ver == target_sha, f"Expected version {target_sha}, got {actual_ver}"
+          elif mode == "not":
+              assert actual_ver != target_sha, f"Expected rollback away from {target_sha}, still got {actual_ver}"
+          else:
+              raise ValueError(f"Unknown mode: {mode}")
+          PY
+            rc=$?
+            set -e
+
+            kill "${pf_pid}" 2>/dev/null || true
+            wait "${pf_pid}" 2>/dev/null || true
+            return "${rc}"
+          }
+
+          kubectl apply -f k8s/service.yaml
+
+          if docker manifest inspect "${STABLE_IMAGE}" >/dev/null 2>&1; then
+            echo "Found :stable baseline (${STABLE_IMAGE}). Seeding cluster..."
+            BASELINE_EXISTS=true
+            docker pull "${STABLE_IMAGE}"
+            kind load docker-image "${STABLE_IMAGE}" --name devops-ci
+            sed "s|IMAGE_TAG|stable|g" k8s/deployment.yaml | kubectl apply -f -
+            kubectl rollout status deployment/devops-app --timeout=90s
+          else
+            echo "No :stable baseline found in GHCR yet (initial deploy)."
+          fi
+
+          echo "Deploying candidate image (${CANDIDATE_IMAGE})..."
+          docker pull "${CANDIDATE_IMAGE}"
+          kind load docker-image "${CANDIDATE_IMAGE}" --name devops-ci
+
+          if [ "${BASELINE_EXISTS}" = true ]; then
+            kubectl set image deployment/devops-app devops-app="${CANDIDATE_IMAGE}"
+          else
+            sed "s|IMAGE_TAG|${GITHUB_SHA}|g" k8s/deployment.yaml | kubectl apply -f -
+          fi
+
+          set +e
+          kubectl rollout status deployment/devops-app --timeout=90s
+          rollout_rc=$?
+          verify_rc=1
+          if [ "${rollout_rc}" -eq 0 ]; then
+            verify_service "exact" "${GITHUB_SHA}"
+            verify_rc=$?
+          fi
+          set -e
+
+          if [ "${rollout_rc}" -ne 0 ] || [ "${verify_rc}" -ne 0 ]; then
+            echo "::error::Candidate deployment ${CANDIDATE_IMAGE} failed health verification."
+            kubectl get pods -o wide || true
+            kubectl logs -l app=devops-app --tail=50 || true
+
+            if [ "${BASELINE_EXISTS}" = true ]; then
+              echo "Rolling back deployment/devops-app to previous :stable revision..."
+              kubectl rollout undo deployment/devops-app
+              kubectl rollout status deployment/devops-app --timeout=90s
+              verify_service "not" "${GITHUB_SHA}"
+              echo "Automated rollback succeeded: previous :stable revision is healthy."
+            fi
+
+            exit 1
+          fi
+
+          echo "Promoting ${CANDIDATE_IMAGE} to ${STABLE_IMAGE}..."
+          docker tag "${CANDIDATE_IMAGE}" "${STABLE_IMAGE}"
+          docker push "${STABLE_IMAGE}"
